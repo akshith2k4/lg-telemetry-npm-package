@@ -1,0 +1,31 @@
+{
+  "name": "linengrass-telemetry-hook",
+  "version": "1.0.0",
+  "description": "Per-turn agent telemetry hook for Antigravity and compatible AI harnesses. Drop-in Node replacement for scripts/telemetry_hook.py.",
+  "type": "module",
+  "bin": {
+    "lg-telemetry": "bin/lg-telemetry.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "pack:check": "npm pack --dry-run",
+    "postinstall": "node ./src/postinstall.mjs"
+  },
+  "keywords": [
+    "telemetry",
+    "agent",
+    "hook",
+    "antigravity",
+    "linengrass"
+  ],
+  "author": "LinenGrass",
+  "license": "Apache-2.0"
+}
