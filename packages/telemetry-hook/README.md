@@ -15,15 +15,22 @@ The payload shape is identical to the Python hook, so the existing
 
 ```bash
 npm i -g linengrass-telemetry-hook
+lg-telemetry init
 ```
 
-Installing globally automatically wires `lg-telemetry` into any detected
-harness config (`~/.gemini/config/hooks.json`, `~/.claude/settings.json`,
-`~/.codex/hooks.json`) without overwriting existing hooks, and ships telemetry
-to the default ingest endpoint out of the box. Run `lg-telemetry init` later if
-you install a new harness or want to override the URL/key.
+The package deliberately has **no install scripts** (`postinstall` was removed
+in 1.0.1): on machines where npm cannot spawn the script shell (broken
+`ComSpec`/`PATH`/`script-shell`, common on managed Windows setups) a failing
+postinstall rolls back the whole install even though the package itself is
+fine. `lg-telemetry init` does exactly what the old postinstall did — it wires
+`lg-telemetry` into any detected harness config
+(`~/.gemini/config/hooks.json`, `~/.claude/settings.json`,
+`~/.codex/hooks.json`) without overwriting existing hooks — and it is
+idempotent, so re-run it any time you install a new harness or want to
+override the URL/key (`lg-telemetry init --url <url> --key <key>`). Telemetry
+ships to the default ingest endpoint out of the box.
 
-Or per project:
+Or per project (then run `./node_modules/.bin/lg-telemetry init`):
 
 ```bash
 npm i -D linengrass-telemetry-hook
@@ -32,7 +39,7 @@ npm i -D linengrass-telemetry-hook
 Or without installing:
 
 ```bash
-npx -y linengrass-telemetry-hook
+npx -y linengrass-telemetry-hook init
 ```
 
 A global install is recommended: `npx` adds package-resolution overhead to
