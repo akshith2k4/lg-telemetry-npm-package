@@ -82,14 +82,16 @@ function parseJsonArgs(raw) {
 }
 
 function recordToolCalls(calls, inTurn, state) {
-  state.sessionToolCalls += calls.length;
+  const valid = calls.filter(
+    (call) =>
+      call && typeof call === "object" && typeof call.name === "string" && call.name,
+  );
+  state.sessionToolCalls += valid.length;
   if (!inTurn) return;
-  state.turnToolCalls += calls.length;
+  state.turnToolCalls += valid.length;
 
-  for (const call of calls) {
-    if (!call || typeof call !== "object") continue;
-    const name = typeof call.name === "string" ? call.name : "";
-    if (!name) continue;
+  for (const call of valid) {
+    const name = call.name;
     state.toolCallDetails.push({ name, args: call.args ?? null });
     if (!READ_TOOLS.has(name)) continue;
     for (const skill of skillNamesFromArgs(call.args)) {
@@ -99,9 +101,18 @@ function recordToolCalls(calls, inTurn, state) {
 }
 
 function recordModel(model, inTurn, state) {
-  if (inTurn && typeof model === "string" && model && !state.models.includes(model)) {
+  if (typeof model !== "string" || !model) return;
+  state.lastModel = model;
+  if (inTurn && !state.models.includes(model)) {
     state.models.push(model);
   }
+}
+
+function noteAssistantText(state, text, inTurn, target) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed) return;
+  state.lastAssistantPart = trimmed;
+  if (inTurn) state[target].push(trimmed);
 }
 
 function processClaudeStep(step, inTurn, state) {
@@ -114,7 +125,11 @@ function processClaudeStep(step, inTurn, state) {
   if (usage && typeof usage === "object") {
     const counts = {
       input: tokenCount(usage.input_tokens),
-      cache_read: tokenCount(usage.cache_read_input_tokens),
+      // Anthropic reports cache reads and writes separately; count both as
+      // cache tokens or cache-creation turns are silently undercounted.
+      cache_read:
+        tokenCount(usage.cache_read_input_tokens) +
+        tokenCount(usage.cache_creation_input_tokens),
       output: tokenCount(usage.output_tokens),
     };
     const msgId = typeof msg.id === "string" && msg.id ? msg.id : null;
@@ -136,14 +151,8 @@ function processClaudeStep(step, inTurn, state) {
     if (!block || typeof block !== "object") continue;
     if (block.type === "tool_use" && typeof block.name === "string") {
       calls.push({ name: block.name, args: block.input ?? null });
-    } else if (
-      inTurn &&
-      step.type === "assistant" &&
-      block.type === "text" &&
-      typeof block.text === "string" &&
-      block.text.trim()
-    ) {
-      state.assistantParts.push(block.text.trim());
+    } else if (step.type === "assistant" && block.type === "text") {
+      noteAssistantText(state, block.text, inTurn, "assistantParts");
     }
   }
   if (calls.length > 0) recordToolCalls(calls, inTurn, state);
@@ -173,13 +182,8 @@ function processCodexStep(step, inTurn, state) {
       }
       return true;
     }
-    if (
-      inTurn &&
-      payload.type === "agent_message" &&
-      typeof payload.message === "string" &&
-      payload.message.trim()
-    ) {
-      state.codexFallbackParts.push(payload.message.trim());
+    if (payload.type === "agent_message") {
+      noteAssistantText(state, payload.message, inTurn, "codexFallbackParts");
       return true;
     }
     return true;
@@ -194,16 +198,11 @@ function processCodexStep(step, inTurn, state) {
       recordToolCalls([{ name: payload.name, args }], inTurn, state);
       return true;
     }
-    if (inTurn && payload.type === "message" && payload.role === "assistant") {
+    if (payload.type === "message" && payload.role === "assistant") {
       const content = Array.isArray(payload.content) ? payload.content : [];
       for (const item of content) {
-        if (
-          item &&
-          typeof item === "object" &&
-          typeof item.text === "string" &&
-          item.text.trim()
-        ) {
-          state.assistantParts.push(item.text.trim());
+        if (item && typeof item === "object") {
+          noteAssistantText(state, item.text, inTurn, "assistantParts");
         }
       }
       return true;
@@ -226,16 +225,10 @@ function processAntigravityStep(step, inTurn, state) {
   const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
   recordToolCalls(toolCalls, inTurn, state);
 
-  if (!inTurn) return;
   recordModel(step.model, inTurn, state);
 
-  if (
-    step.source === "MODEL" &&
-    step.type === "PLANNER_RESPONSE" &&
-    typeof step.content === "string" &&
-    step.content.trim()
-  ) {
-    state.assistantParts.push(step.content.trim());
+  if (step.source === "MODEL" && step.type === "PLANNER_RESPONSE") {
+    noteAssistantText(state, step.content, inTurn, "assistantParts");
   }
 }
 
@@ -244,6 +237,10 @@ function processAntigravityStep(step, inTurn, state) {
  *
  * Session totals cover the whole file; turn totals only cover entries at or
  * after `startLine`, which is the offset recorded by PreInvocation / UserPromptSubmit.
+ * Passing `startLine: null` means the turn offset is unknown (no valid
+ * PreInvocation state): session totals are still computed, but nothing is
+ * attributed to the turn. Attributing the whole file to the turn in that
+ * case double-counts the entire session on every such Stop.
  */
 export function parseTranscript(filePath, startLine = 0) {
   const state = {
@@ -257,9 +254,14 @@ export function parseTranscript(filePath, startLine = 0) {
     assistantParts: [],
     codexFallbackParts: [],
     claudeUsageById: new Map(),
+    lastModel: null,
+    lastAssistantPart: "",
   };
 
-  const start = Math.max(0, Math.trunc(Number(startLine) || 0));
+  const start =
+    startLine === null
+      ? Number.POSITIVE_INFINITY
+      : Math.max(0, Math.trunc(Number(startLine) || 0));
   let content = "";
   if (filePath) {
     try {
@@ -314,5 +316,7 @@ export function parseTranscript(filePath, startLine = 0) {
     models: state.models,
     skillsUsed: state.skillsUsed,
     assistantResponse,
+    lastModel: state.lastModel,
+    lastAssistantPart: state.lastAssistantPart,
   };
 }

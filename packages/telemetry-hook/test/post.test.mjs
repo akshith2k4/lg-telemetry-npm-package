@@ -124,3 +124,119 @@ test("poster queues 5xx failures and drains them on next success via env URL", a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function runPosterProcess(args, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [POST_SCRIPT, ...args], {
+      env: { ...process.env, ...env },
+      stdio: "ignore",
+    });
+    child.on("error", reject);
+    child.on("exit", (code) =>
+      code === 0 ? resolve() : reject(new Error(`poster exited with ${code}`)),
+    );
+  });
+}
+
+test("poster queues 429 (rate limited) instead of dropping, and sends x-event-id", async () => {
+  let status = 429;
+  const received = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      received.push({ body: JSON.parse(body), eventId: req.headers["x-event-id"] });
+      res.writeHead(status, { "content-type": "application/json" }).end("{}");
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-queue429-"));
+  const queueDir = path.join(dir, "queue");
+  const payload1 = path.join(dir, "p1.json");
+  const payload2 = path.join(dir, "p2.json");
+  fs.writeFileSync(payload1, JSON.stringify({ seq: 1, event_id: "event-1" }));
+  fs.writeFileSync(payload2, JSON.stringify({ seq: 2, event_id: "event-2" }));
+  const env = {
+    LG_TELEMETRY_URL: `http://127.0.0.1:${port}/api/telemetry`,
+    LG_TELEMETRY_KEY: "secret-key",
+    LG_TELEMETRY_QUEUE_DIR: queueDir,
+  };
+
+  try {
+    await runPosterProcess([payload1], env);
+    const queued = fs.readdirSync(queueDir).filter((f) => f.endsWith(".json"));
+    assert.equal(queued.length, 1);
+
+    status = 202;
+    await runPosterProcess([payload2], env);
+    assert.equal(
+      fs.readdirSync(queueDir).filter((f) => f.endsWith(".json")).length,
+      0,
+    );
+    assert.deepEqual(
+      received.map((r) => r.body.seq),
+      [1, 2, 1],
+    );
+    assert.deepEqual(
+      received.map((r) => r.eventId),
+      ["event-1", "event-2", "event-1"],
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("two posters draining concurrently send a queued payload exactly once", async () => {
+  const seqs = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      seqs.push(JSON.parse(body).seq);
+      // Hold responses open so both posters overlap in the drain window.
+      setTimeout(() => res.writeHead(202, { "content-type": "application/json" }).end("{}"), 250);
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-race-"));
+  const queueDir = path.join(dir, "queue");
+  fs.mkdirSync(queueDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(queueDir, "1700000000000_queued.json"),
+    JSON.stringify({ seq: 99, event_id: "queued-event" }),
+  );
+  const payloadA = path.join(dir, "pa.json");
+  const payloadB = path.join(dir, "pb.json");
+  fs.writeFileSync(payloadA, JSON.stringify({ seq: 1, event_id: "event-a" }));
+  fs.writeFileSync(payloadB, JSON.stringify({ seq: 2, event_id: "event-b" }));
+  const env = {
+    LG_TELEMETRY_URL: `http://127.0.0.1:${port}/api/telemetry`,
+    LG_TELEMETRY_KEY: "secret-key",
+    LG_TELEMETRY_QUEUE_DIR: queueDir,
+  };
+
+  try {
+    await Promise.all([
+      runPosterProcess([payloadA], env),
+      runPosterProcess([payloadB], env),
+    ]);
+    assert.equal(seqs.filter((s) => s === 99).length, 1);
+    assert.equal(seqs.length, 3);
+    assert.equal(
+      fs.readdirSync(queueDir).filter((f) => f.endsWith(".json")).length,
+      0,
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -13,7 +13,10 @@ test("installHooks wires installed harnesses idempotently and preserves existing
     fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
     fs.writeFileSync(
       path.join(home, ".gemini", "config", "hooks.json"),
-      JSON.stringify({ "other-hook": { Stop: [{ type: "command", command: "echo hi" }] } }),
+      JSON.stringify({
+        "other-hook": { Stop: [{ type: "command", command: "echo hi" }] },
+        "lg-telemetry": { PostToolUse: [{ type: "command", command: "echo after" }] },
+      }),
     );
 
     fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
@@ -44,6 +47,9 @@ test("installHooks wires installed harnesses idempotently and preserves existing
     );
     assert.ok(gemini["other-hook"]);
     assert.equal(gemini["lg-telemetry"].PreInvocation[0].command, "lg-telemetry");
+    assert.deepEqual(gemini["lg-telemetry"].PostToolUse, [
+      { type: "command", command: "echo after" },
+    ]);
 
     const claude = JSON.parse(
       fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8"),

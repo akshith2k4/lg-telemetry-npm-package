@@ -47,21 +47,27 @@ function wireAntigravity(homeDir) {
   if (!existing.ok) return { harness: "antigravity", status: "skipped", filePath, reason: existing.reason };
 
   const data = existing.data;
-  const current = data["lg-telemetry"];
-  const alreadyWired =
-    current &&
-    typeof current === "object" &&
-    hasLgTelemetryCommand(current.PreInvocation) &&
-    hasLgTelemetryCommand(current.Stop);
+  const existingKey = data["lg-telemetry"];
+  const current =
+    existingKey && typeof existingKey === "object" && !Array.isArray(existingKey)
+      ? existingKey
+      : {};
+  const hasPre = hasLgTelemetryCommand(current.PreInvocation);
+  const hasStop = hasLgTelemetryCommand(current.Stop);
 
-  if (alreadyWired) {
+  if (hasPre && hasStop) {
     return { harness: "antigravity", status: "unchanged", filePath };
   }
 
-  data["lg-telemetry"] = {
-    PreInvocation: [{ type: "command", command: "lg-telemetry", timeout: 5 }],
-    Stop: [{ type: "command", command: "lg-telemetry", timeout: 5 }],
-  };
+  // Merge per-event instead of replacing the whole key, so any other
+  // events or settings the user put under "lg-telemetry" survive init.
+  if (!hasPre) {
+    current.PreInvocation = [{ type: "command", command: "lg-telemetry", timeout: 5 }];
+  }
+  if (!hasStop) {
+    current.Stop = [{ type: "command", command: "lg-telemetry", timeout: 5 }];
+  }
+  data["lg-telemetry"] = current;
   writeJsonObject(filePath, data);
   return { harness: "antigravity", status: "updated", filePath };
 }

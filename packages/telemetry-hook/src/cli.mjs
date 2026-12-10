@@ -46,9 +46,13 @@ Commands / Options:
 }
 
 async function readStdin() {
-  let raw = "";
-  for await (const chunk of process.stdin) raw += chunk;
-  return raw;
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  // Decode once after concatenating: `raw += chunk` decodes each chunk
+  // separately and corrupts any multibyte character split across chunks.
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function parseFlag(argv, name) {

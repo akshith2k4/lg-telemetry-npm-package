@@ -108,6 +108,13 @@ test("PreInvocation records the offset and Stop consumes it", async () => {
     assert.equal(record.termination_reason, "NO_TOOL_CALL");
     assert.equal(typeof record.wall_time_ms, "number");
     assert.ok(record.wall_time_ms >= 0);
+    assert.equal(typeof record.event_id, "string");
+    assert.ok(record.event_id.length > 0);
+    assert.equal(typeof record.timezone_offset_minutes, "number");
+    const turnStartMs = Date.parse(record.turn_start_timestamp);
+    const endMs = Date.parse(record.timestamp);
+    assert.ok(Number.isFinite(turnStartMs) && turnStartMs <= endMs);
+    assert.ok(Math.abs(endMs - turnStartMs - record.wall_time_ms) < 1000);
   } finally {
     restore();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -139,8 +146,13 @@ test("Stop without PreInvocation degrades safely", async () => {
       { dryRun: true },
     );
     assert.equal(record.wall_time_ms, null);
-    assert.deepEqual(record.turn_tokens, { input: 5, cache_read: 0, output: 1 });
-    assert.deepEqual(record.models_used, ["m"]);
+    assert.equal(record.turn_start_timestamp, null);
+    // No PreInvocation state: session totals are still known, but nothing
+    // may be attributed to this turn — the whole file is not this turn.
+    assert.deepEqual(record.session_tokens, { input: 5, cache_read: 0, output: 1 });
+    assert.deepEqual(record.turn_tokens, { input: 0, cache_read: 0, output: 0 });
+    assert.deepEqual(record.models_used, []);
+    assert.equal(record.model_configured, "m");
   } finally {
     restore();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -239,7 +251,8 @@ test("stale turn state is overwritten on PreInvocation and ignored on Stop", asy
       { dryRun: true },
     );
     assert.equal(record.wall_time_ms, null);
-    assert.deepEqual(record.turn_tokens, { input: 4, cache_read: 0, output: 1 });
+    assert.deepEqual(record.session_tokens, { input: 4, cache_read: 0, output: 1 });
+    assert.deepEqual(record.turn_tokens, { input: 0, cache_read: 0, output: 0 });
   } finally {
     restore();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -346,6 +359,97 @@ test("supports Claude Code and Codex UserPromptSubmit + Stop payloads", async ()
     assert.deepEqual(codexRecord.tool_calls, [
       { name: "exec_command", args: { cmd: "git status" } },
     ]);
+  } finally {
+    restore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("future turn_start yields null wall time, never a negative one", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-hook-"));
+  const transcript = path.join(dir, "transcript.jsonl");
+  fs.writeFileSync(
+    transcript,
+    `${JSON.stringify({ input_tokens: 4, output_tokens: 1, model: "m" })}\n`,
+  );
+  const restore = withEnv({
+    LG_TELEMETRY_STATE_DIR: dir,
+    LG_TELEMETRY_URL: "",
+  });
+  try {
+    fs.writeFileSync(
+      statePathFor("future-conv"),
+      JSON.stringify({ turn_start: Date.now() / 1000 + 3600, start_line: 0 }),
+    );
+    const record = await runHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "future-conv",
+        transcriptPath: transcript,
+        cwd: dir,
+      },
+      { dryRun: true },
+    );
+    assert.equal(record.wall_time_ms, null);
+    assert.equal(record.turn_start_timestamp, null);
+  } finally {
+    restore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("state recorded against a different transcript is not applied to this one", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-hook-"));
+  const transcriptA = path.join(dir, "a.jsonl");
+  const transcriptB = path.join(dir, "b.jsonl");
+  fs.writeFileSync(
+    transcriptA,
+    `${JSON.stringify({ input_tokens: 10, output_tokens: 1, model: "m" })}\n`,
+  );
+  fs.writeFileSync(
+    transcriptB,
+    `${JSON.stringify({ input_tokens: 99, output_tokens: 9, model: "other" })}\n`,
+  );
+  const restore = withEnv({
+    LG_TELEMETRY_STATE_DIR: dir,
+    LG_TELEMETRY_URL: "",
+  });
+  try {
+    await runHook({
+      hookEventName: "PreInvocation",
+      conversationId: "mismatch-conv",
+      transcriptPath: transcriptA,
+      cwd: dir,
+    });
+    const record = await runHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "mismatch-conv",
+        transcriptPath: transcriptB,
+        cwd: dir,
+      },
+      { dryRun: true },
+    );
+    assert.equal(record.wall_time_ms, null);
+    assert.deepEqual(record.session_tokens, { input: 99, cache_read: 0, output: 9 });
+    assert.deepEqual(record.turn_tokens, { input: 0, cache_read: 0, output: 0 });
+
+    // A Stop that omits transcriptPath falls back to the recorded one.
+    await runHook({
+      hookEventName: "PreInvocation",
+      conversationId: "fallback-conv",
+      transcriptPath: transcriptA,
+      cwd: dir,
+    });
+    fs.appendFileSync(
+      transcriptA,
+      `${JSON.stringify({ input_tokens: 20, output_tokens: 2, model: "m" })}\n`,
+    );
+    const fallback = await runHook(
+      { hookEventName: "Stop", conversationId: "fallback-conv", cwd: dir },
+      { dryRun: true },
+    );
+    assert.deepEqual(fallback.turn_tokens, { input: 20, cache_read: 0, output: 2 });
   } finally {
     restore();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -10,7 +10,12 @@ const MAX_LOG_BYTES = 64 * 1024;
 
 const args = process.argv.slice(2);
 const payloadPath = args.length >= 2 ? args[1] : args[0];
-const url = (process.env.LG_TELEMETRY_URL ?? (args.length >= 2 ? args[0] : "")).trim();
+// Empty env var must not shadow the legacy URL argv: `??` only falls back
+// on null/undefined, so LG_TELEMETRY_URL="" silently dropped argv-posted
+// payloads.
+const url =
+  (process.env.LG_TELEMETRY_URL ?? "").trim() ||
+  (args.length >= 2 ? args[0].trim() : "");
 const key = (process.env.LG_TELEMETRY_KEY ?? "").trim();
 
 function queueDirectory() {
@@ -49,7 +54,40 @@ function removeFile(file) {
   }
 }
 
+const CLAIM_RECLAIM_MS = 60_000;
+
+function reclaimStaleClaims(dir, now = Date.now()) {
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const marker = name.indexOf(".claim-");
+    if (marker === -1) continue;
+    const full = path.join(dir, name);
+    let mtimeMs;
+    try {
+      mtimeMs = fs.statSync(full).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (now - mtimeMs <= CLAIM_RECLAIM_MS) continue;
+    // A poster claimed this file (atomic rename) and died before finishing.
+    // Put it back under its queue name unless that slot is occupied again.
+    const original = path.join(dir, name.slice(0, marker));
+    try {
+      if (!fs.existsSync(original)) fs.renameSync(full, original);
+      else fs.unlinkSync(full);
+    } catch {
+      // Another poster reclaimed it first; nothing to do.
+    }
+  }
+}
+
 function pruneQueue(dir, now = Date.now()) {
+  reclaimStaleClaims(dir, now);
   try {
     const entries = fs
       .readdirSync(dir)
@@ -95,15 +133,30 @@ function enqueuePayload(body) {
 async function sendPayload(body) {
   const headers = { "content-type": "application/json" };
   if (key) headers["x-api-key"] = key;
+  try {
+    const eventId = JSON.parse(body)?.event_id;
+    if (typeof eventId === "string" && eventId) headers["x-event-id"] = eventId;
+  } catch {
+    // Legacy/opaque payloads carry no event id; ship them as before.
+  }
 
   try {
     const res = await fetch(url, {
       method: "POST",
       headers,
       body,
-      signal: AbortSignal.timeout(2000),
+      // 10s, not 2s: the poster is detached so this cannot block the hook,
+      // and a 2s abort routinely fired after the server had already stored
+      // the record, causing a queued redelivery to be counted twice.
+      signal: AbortSignal.timeout(10000),
     });
     if (res.ok) return { outcome: "sent" };
+    // 408/429 are transient (timeout / rate limited): queue for redelivery
+    // instead of dropping the turn permanently.
+    if (res.status === 408 || res.status === 429 || res.status >= 500) {
+      logError(`HTTP ${res.status} (queued)`);
+      return { outcome: "retry" };
+    }
     if (res.status >= 400 && res.status < 500) {
       logError(`HTTP ${res.status} (dropped)`);
       return { outcome: "drop" };
@@ -134,15 +187,34 @@ async function drainQueue() {
 
   for (const name of files) {
     const full = path.join(dir, name);
-    let body;
+    // Claim by atomic rename before sending. Two posters draining at once
+    // (one per recent Stop) previously both read and sent the same queued
+    // file before either unlinked it, delivering the turn twice. Only the
+    // poster that wins the rename sends it; the loser moves on.
+    const claimed = `${full}.claim-${process.pid}-${randomUUID()}`;
     try {
-      body = fs.readFileSync(full, "utf8");
+      fs.renameSync(full, claimed);
     } catch {
       continue;
     }
+    try {
+      fs.utimesSync(claimed, new Date(), new Date());
+    } catch {
+      // Freshness is only for stale-claim reclaim; ignore failures.
+    }
+    let body;
+    try {
+      body = fs.readFileSync(claimed, "utf8");
+    } catch {
+      removeFile(claimed);
+      continue;
+    }
     const { outcome } = await sendPayload(body);
-    if (outcome === "retry") break;
-    removeFile(full);
+    removeFile(claimed);
+    if (outcome === "retry") {
+      enqueuePayload(body);
+      break;
+    }
   }
 }
 

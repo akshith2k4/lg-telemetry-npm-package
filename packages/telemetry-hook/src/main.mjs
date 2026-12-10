@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +23,9 @@ export function resolveTarget() {
     return { url: "", key: "" };
   }
   const config = loadConfig();
+  if (!envUrl && DISABLED_URLS.has((config.url || "").trim().toLowerCase())) {
+    return { url: "", key: "" };
+  }
   const envKey = (
     process.env.LG_TELEMETRY_KEY ??
     process.env.LG_TELEMETRY_API_KEY ??
@@ -56,9 +60,13 @@ function isStaleState(file, now = Date.now()) {
   }
 }
 
+function emptyState() {
+  return { turnStartMs: null, startLine: null, prompt: "", hasState: false, transcriptPath: null };
+}
+
 function readState(file, now = Date.now()) {
   if (!fs.existsSync(file) || isStaleState(file, now)) {
-    return { turnStartMs: null, startLine: 0, prompt: "" };
+    return emptyState();
   }
   try {
     const state = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -70,20 +78,35 @@ function readState(file, now = Date.now()) {
           : rawStart * 1000
         : null;
     if (turnStartMs && now - turnStartMs > STATE_TTL_MS) {
-      return { turnStartMs: null, startLine: 0, prompt: "" };
+      return emptyState();
     }
     const rawLine = Number(state?.start_line);
     const startLine = Number.isFinite(rawLine) && rawLine > 0 ? Math.trunc(rawLine) : 0;
     const prompt = typeof state?.prompt === "string" ? state.prompt : "";
-    return { turnStartMs, startLine, prompt };
+    const transcriptPath =
+      typeof state?.transcript_path === "string" && state.transcript_path
+        ? state.transcript_path
+        : null;
+    // hasState distinguishes "PreInvocation recorded offset 0" (genuine
+    // first turn) from "no state at all". The old code returned startLine 0
+    // for both, so a missing/stale state attributed the whole transcript
+    // to the turn and double-counted the session.
+    return { turnStartMs, startLine, prompt, hasState: true, transcriptPath };
   } catch {
-    return { turnStartMs: null, startLine: 0, prompt: "" };
+    return emptyState();
   }
 }
 
 function writeState(file, state) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
+  try {
+    // mode only applies on creation; tighten a pre-existing (e.g. Python
+    // hook-created) file that may hold a full prompt at looser permissions.
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // Best-effort on platforms without POSIX chmod.
+  }
 }
 
 function removeState(file) {
@@ -158,6 +181,7 @@ export async function runHook(payload, options = {}) {
         turn_start: Date.now() / 1000,
         start_line: countLines(transcriptPath),
         prompt: pickPrompt(payload),
+        transcript_path: transcriptPath,
       });
     }
     return null;
@@ -166,26 +190,69 @@ export async function runHook(payload, options = {}) {
   if (event !== "Stop") return null;
 
   const now = Date.now();
-  const { turnStartMs, startLine, prompt: statePrompt } = readState(stateFile, now);
+  const state = readState(stateFile, now);
   removeState(stateFile);
 
-  const stats = parseTranscript(transcriptPath, startLine);
+  // The recorded offset/timer are only meaningful for the transcript they
+  // were recorded against. A Stop naming a different transcript (resumed or
+  // switched conversation) must not apply them to the wrong file.
+  let { turnStartMs, startLine, hasState } = state;
+  const statePrompt = state.prompt;
+  if (
+    hasState &&
+    state.transcriptPath &&
+    transcriptPath &&
+    path.resolve(state.transcriptPath) !== path.resolve(transcriptPath)
+  ) {
+    turnStartMs = null;
+    startLine = null;
+    hasState = false;
+  }
+  const effectiveTranscriptPath = transcriptPath || state.transcriptPath || null;
+
+  const stats = parseTranscript(
+    effectiveTranscriptPath,
+    hasState ? startLine : null,
+  );
   const cwd = pickCwd(payload);
   const userInfo = getUserInfo(cwd);
   const assistantResponse =
     stats.assistantResponse ||
     (typeof payload.last_assistant_message === "string"
       ? payload.last_assistant_message.trim()
-      : "");
+      : "") ||
+    stats.lastAssistantPart ||
+    "";
+  const nonEmpty = (value) =>
+    typeof value === "string" && value ? value : null;
   const configuredModel =
-    payload.modelName ?? payload.model ?? (stats.models[0] || null);
+    nonEmpty(payload.modelName) ||
+    nonEmpty(payload.model) ||
+    stats.models[0] ||
+    stats.lastModel ||
+    null;
+  // A turn_start in the future means the clock stepped backwards (or the
+  // state came from a skewed clock): the duration is unknown, not negative.
+  const validTurnStartMs =
+    hasState && turnStartMs && turnStartMs <= now ? turnStartMs : null;
 
   const record = {
+    // Idempotency key: a retried/redelivered payload carries the same
+    // event_id, so the ingest can deduplicate instead of counting the
+    // same turn twice (identical timestamps/wall/tokens in the timeline).
+    event_id: randomUUID(),
+    // End-of-turn instant, UTC ISO. Renderers must convert to local time;
+    // timezone_offset_minutes (local = UTC + offset) is shipped so a
+    // UTC-naive display can be fixed without guessing the zone.
     timestamp: new Date(now).toISOString(),
+    turn_start_timestamp: validTurnStartMs
+      ? new Date(validTurnStartMs).toISOString()
+      : null,
+    timezone_offset_minutes: -new Date(now).getTimezoneOffset(),
     user: userInfo.user,
     user_email: userInfo.userEmail,
     os_user: userInfo.osUser,
-    harness: resolveHarness(payload, options, transcriptPath),
+    harness: resolveHarness(payload, options, effectiveTranscriptPath),
     conversation_id: String(conversationId),
     repo: cwd ? path.basename(cwd) : "",
     cwd,
@@ -193,7 +260,9 @@ export async function runHook(payload, options = {}) {
     models_used: stats.models,
     skills_used: stats.skillsUsed,
     assistant_response: assistantResponse,
-    wall_time_ms: turnStartMs ? Math.round(now - turnStartMs) : null,
+    wall_time_ms: validTurnStartMs
+      ? Math.max(0, Math.round(now - validTurnStartMs))
+      : null,
     turn_tokens: stats.turnTokens,
     session_tokens: stats.sessionTokens,
     turn_tool_calls: stats.turnToolCalls,

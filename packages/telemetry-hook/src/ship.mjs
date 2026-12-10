@@ -37,6 +37,15 @@ export function shipAsync({ url, key, record }) {
         LG_TELEMETRY_KEY: key || "",
       },
     });
+    child.on("error", () => {
+      // Poster never started; don't orphan the payload temp file, and
+      // don't let an unhandled 'error' event crash the hook process.
+      try {
+        fs.unlinkSync(payloadPath);
+      } catch {
+        // Already gone.
+      }
+    });
     child.unref();
   } catch {
     if (payloadPath) {

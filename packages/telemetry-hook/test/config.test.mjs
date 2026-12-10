@@ -80,6 +80,32 @@ test("environment overrides the config file", () => {
   }
 });
 
+test('config url of "off" disables shipping unless env url overrides it', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-config-"));
+  const file = path.join(dir, "off.json");
+  fs.writeFileSync(file, JSON.stringify({ url: "off", key: "config-key" }));
+
+  const restore = withEnv({
+    LG_TELEMETRY_CONFIG: file,
+    LG_TELEMETRY_URL: "",
+    LG_TELEMETRY_KEY: "",
+    LG_TELEMETRY_API_KEY: "",
+    LG_TELEMETRY_DISABLED: "",
+  });
+
+  try {
+    assert.deepEqual(resolveTarget(), { url: "", key: "" });
+    process.env.LG_TELEMETRY_URL = "https://env.test/api/telemetry";
+    assert.deepEqual(resolveTarget(), {
+      url: "https://env.test/api/telemetry",
+      key: "config-key",
+    });
+  } finally {
+    restore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("missing or broken config falls back to default url, and disable flag turns it off", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-config-"));
   const file = path.join(dir, "broken.json");

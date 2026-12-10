@@ -8,8 +8,12 @@ PreInvocation / UserPromptSubmit ─▶ record turn start + transcript offset
 Stop ─▶ wall time, tokens, tool calls, skills, model, answer ─▶ POST
 ```
 
-The payload shape is identical to the Python hook, so the existing
-`POST /api/telemetry` ingest and dashboard work unchanged.
+The payload is a superset of the Python hook's (it adds `event_id`,
+`turn_start_timestamp`, and `timezone_offset_minutes`), so the existing
+`POST /api/telemetry` ingest keeps working unchanged. Ingests should treat
+`event_id` as an idempotency key (unique constraint / dedupe on redelivery)
+and render `timestamp`/`turn_start_timestamp` in the viewer's local timezone,
+not as bare UTC.
 
 ## Install
 
@@ -129,14 +133,20 @@ JSON
 chmod 600 ~/.config/lg-telemetry.json
 ```
 
+On Windows the same file is `%USERPROFILE%\.config\lg-telemetry.json`
+(create it with any editor; `lg-telemetry init --url <url> --key <key>` also
+works there).
+
 Environment variables override the file:
 
 | Variable | Purpose |
 | --- | --- |
-| `LG_TELEMETRY_URL` | Ingest URL. If unset (and no config URL), nothing is shipped. |
+| `LG_TELEMETRY_URL` | Ingest URL. If unset (and no config URL), the built-in default ingest URL is used. Set it to `off`/`none`/`false`/`disabled` to ship nothing. |
+| `LG_TELEMETRY_DISABLED` | `1` disables shipping entirely, whatever URL is configured. |
 | `LG_TELEMETRY_KEY` | API key, sent as `x-api-key` (never appears in `ps`). |
 | `LG_TELEMETRY_API_KEY` | Alias for `LG_TELEMETRY_KEY`. |
 | `LG_TELEMETRY_CONFIG` | Alternate config path instead of `~/.config/lg-telemetry.json`. |
+| `LG_TELEMETRY_QUEUE_DIR` | Where failed payloads are spooled for retry (default: `~/.cache/lg-telemetry/queue`). |
 | `LG_TELEMETRY_STATE_DIR` | Where turn state lives (default: OS temp dir). |
 | `LG_HARNESS` | Harness name stored in the record (default: `antigravity`). |
 | `LG_USER_NAME` | Override the resolved developer name. |
@@ -147,14 +157,22 @@ exactly like the Python hook.
 ## What a record contains
 
 - **Who / where:** user, email, OS user, harness, repo, cwd, conversation id
+- **When:** `event_id` (idempotency key, constant across redeliveries of the
+  same turn), `timestamp` (turn **end**, UTC ISO), `turn_start_timestamp`
+  (turn **start**, UTC ISO, `null` when unknown), `timezone_offset_minutes`
+  (local = UTC + offset), and `wall_time_ms` (start→stop only; time spent
+  between turns — user idle, subagent runs in other invocations — is in no
+  turn's wall time)
 - **What ran:** configured model, models used, skills used (detected from
-  `skills/<name>/SKILL.md` reads), full user prompt (`prompt_preview`)
+  `skills/<name>/SKILL.md` reads), the full user prompt (`prompt_preview` — the
+  field name is historical, the hook sends the whole prompt, untruncated)
 - **Cost:** wall time, turn and session input/cache/output tokens, tool calls
   (counts + `{ name, args }` list for the turn)
 - **Outcome:** termination reason and the full assistant answer (200k cap)
 
-The full answer is shipped to the ingest API, which stores it in object storage
-and keeps a short preview in Postgres. Treat this data as sensitive.
+The full prompt and the full answer are shipped to the ingest API, which stores
+both in object storage and keeps a short preview of each in Postgres. Treat this
+data as sensitive.
 
 ## CLI
 
@@ -188,6 +206,8 @@ the swap.
 - Ships the payload through a `0600` temp file, so large answers cannot hit
   `ARG_MAX` and the payload is not visible in process arguments.
 - Supports a config file and `LG_HARNESS`.
+- Sends a per-turn `event_id` (also as the `x-event-id` header) so retries
+  can be deduplicated by the ingest instead of double-counting a turn.
 - Ignores malformed transcript steps instead of failing the turn.
 - Requires Node 20+ (uses the built-in Fetch API); no runtime dependencies.
 

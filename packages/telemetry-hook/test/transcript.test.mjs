@@ -106,6 +106,49 @@ test("parseTranscript separates session and turn totals", () => {
   }
 });
 
+test("null startLine attributes nothing to the turn but keeps session totals", () => {
+  const { dir, file } = tempFile("transcript.jsonl", `${lines.map(JSON.stringify).join("\n")}\n`);
+  try {
+    const stats = parseTranscript(file, null);
+    assert.deepEqual(stats.sessionTokens, { input: 1000, cache_read: 100, output: 50 });
+    assert.deepEqual(stats.turnTokens, { input: 0, cache_read: 0, output: 0 });
+    assert.equal(stats.turnToolCalls, 0);
+    assert.deepEqual(stats.toolCalls, []);
+    assert.deepEqual(stats.models, []);
+    assert.equal(stats.assistantResponse, "");
+    assert.equal(stats.lastModel, "gemini-3-flash");
+    assert.equal(stats.lastAssistantPart, "Second answer");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Claude cache creation tokens count as cache tokens", () => {
+  const { dir, file } = tempFile(
+    "claude.jsonl",
+    `${JSON.stringify({
+      type: "assistant",
+      message: {
+        id: "msg_1",
+        model: "claude-sonnet-4-5",
+        usage: {
+          input_tokens: 10,
+          cache_read_input_tokens: 50,
+          cache_creation_input_tokens: 7,
+          output_tokens: 5,
+        },
+        content: [{ type: "text", text: "hi" }],
+      },
+    })}\n`,
+  );
+  try {
+    const stats = parseTranscript(file, 0);
+    assert.deepEqual(stats.turnTokens, { input: 10, cache_read: 57, output: 5 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("caps the assistant response at the receiver limit", () => {
   const content = "x".repeat(200_005);
   const { dir, file } = tempFile(
