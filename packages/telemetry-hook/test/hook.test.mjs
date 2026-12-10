@@ -456,6 +456,81 @@ test("state recorded against a different transcript is not applied to this one",
   }
 });
 
+test("a turn with no assistant text does not inherit the previous turn's answer", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-hook-"));
+  const transcript = path.join(dir, "transcript.jsonl");
+  fs.writeFileSync(
+    transcript,
+    [
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          model: "m1",
+          content: [{ type: "text", text: "OLD ANSWER FROM TURN 1" }],
+        },
+      }),
+      // Turn 2 is tool-only: it produces no assistant text of its own.
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          model: "m1",
+          content: [{ type: "tool_use", name: "Read", input: { path: "x" } }],
+        },
+      }),
+    ].join("\n") + "\n",
+  );
+
+  const restore = withEnv({
+    LG_TELEMETRY_STATE_DIR: dir,
+    LG_USER_NAME: "tester",
+    LG_TELEMETRY_URL: "",
+  });
+
+  try {
+    fs.writeFileSync(
+      statePathFor("tool-only"),
+      JSON.stringify({
+        turn_start: Date.now() / 1000 - 2,
+        start_line: 1,
+        prompt: "turn 2 prompt",
+        transcript_path: transcript,
+      }),
+    );
+
+    const record = await runHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "tool-only",
+        transcriptPath: transcript,
+        cwd: dir,
+      },
+      { dryRun: true },
+    );
+
+    assert.equal(record.turn_tool_calls, 1);
+    assert.equal(record.prompt_preview, "turn 2 prompt");
+    // The known offset proves this turn said nothing; the previous answer must
+    // not be attributed to it.
+    assert.equal(record.assistant_response, "");
+
+    // With no usable state the offset is unknown, so the last text in the file
+    // is still the best available answer.
+    const noState = await runHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "no-state",
+        transcriptPath: transcript,
+        cwd: dir,
+      },
+      { dryRun: true },
+    );
+    assert.equal(noState.assistant_response, "OLD ANSWER FROM TURN 1");
+  } finally {
+    restore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("unknown events are ignored", async () => {
   assert.equal(await runHook({ hookEventName: "" }), null);
   assert.equal(await runHook({ hookEventName: "SomethingElse" }), null);

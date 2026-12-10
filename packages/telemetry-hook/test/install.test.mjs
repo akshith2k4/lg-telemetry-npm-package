@@ -113,6 +113,49 @@ test("installHooks skips invalid JSON without overwriting and wires Codex when p
   }
 });
 
+test("installHooks appends to existing lg-telemetry events instead of replacing them", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-install-"));
+  const hooksFile = path.join(home, ".gemini", "config", "hooks.json");
+
+  try {
+    fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
+    fs.writeFileSync(
+      hooksFile,
+      JSON.stringify({
+        "lg-telemetry": {
+          PreInvocation: [{ type: "command", command: "my-own-script" }],
+          Stop: [{ type: "command", command: "my-own-stop" }],
+          PostToolUse: [{ type: "command", command: "echo after" }],
+        },
+      }),
+    );
+
+    const first = installHooks(home);
+    assert.equal(first.find((r) => r.harness === "antigravity").status, "updated");
+
+    const wired = JSON.parse(fs.readFileSync(hooksFile, "utf8"))["lg-telemetry"];
+    // The user's own commands survive; ours are appended after them.
+    assert.deepEqual(wired.PreInvocation, [
+      { type: "command", command: "my-own-script" },
+      { type: "command", command: "lg-telemetry", timeout: 5 },
+    ]);
+    assert.deepEqual(wired.Stop, [
+      { type: "command", command: "my-own-stop" },
+      { type: "command", command: "lg-telemetry", timeout: 5 },
+    ]);
+    assert.deepEqual(wired.PostToolUse, [{ type: "command", command: "echo after" }]);
+
+    // Re-running must not append a second copy.
+    const second = installHooks(home);
+    assert.equal(second.find((r) => r.harness === "antigravity").status, "unchanged");
+    const again = JSON.parse(fs.readFileSync(hooksFile, "utf8"))["lg-telemetry"];
+    assert.equal(again.PreInvocation.length, 2);
+    assert.equal(again.Stop.length, 2);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("writeTelemetryConfig writes url and key to LG_TELEMETRY_CONFIG", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-cfg-"));
   const prev = process.env.LG_TELEMETRY_CONFIG;

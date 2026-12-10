@@ -1,6 +1,6 @@
 {
   "name": "linengrass-telemetry-hook",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Per-turn agent telemetry hook for Antigravity and compatible AI harnesses. Drop-in Node replacement for scripts/telemetry_hook.py.",
   "type": "module",
   "bin": {

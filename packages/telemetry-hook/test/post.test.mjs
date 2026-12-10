@@ -40,7 +40,14 @@ test("poster sends the payload and key, then deletes the temp file", async () =>
           payloadFile,
         ],
         {
-          env: { ...process.env, LG_TELEMETRY_KEY: "secret-key" },
+          env: {
+            ...process.env,
+            LG_TELEMETRY_KEY: "secret-key",
+            // Isolate the spool: a successful send drains the queue, and
+            // without this the test would drain (and delete) the developer's
+            // real ~/.cache/lg-telemetry/queue payloads into this server.
+            LG_TELEMETRY_QUEUE_DIR: path.join(dir, "queue"),
+          },
           stdio: "ignore",
         },
       );
@@ -185,6 +192,52 @@ test("poster queues 429 (rate limited) instead of dropping, and sends x-event-id
       received.map((r) => r.eventId),
       ["event-1", "event-2", "event-1"],
     );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("poster honours the LG_TELEMETRY_API_KEY alias when LG_TELEMETRY_KEY is unset", async () => {
+  let receivedKey = null;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      receivedKey = req.headers["x-api-key"];
+      res.writeHead(202, { "content-type": "application/json" }).end("{}");
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lg-telemetry-alias-"));
+  const payloadFile = path.join(dir, "payload.json");
+  fs.writeFileSync(payloadFile, JSON.stringify({ hello: "alias" }));
+
+  const env = {
+    ...process.env,
+    LG_TELEMETRY_API_KEY: "alias-key",
+    LG_TELEMETRY_QUEUE_DIR: path.join(dir, "queue"),
+  };
+  delete env.LG_TELEMETRY_KEY;
+
+  try {
+    // Legacy argv path: nothing passes the resolved key down, so post.mjs has
+    // to read the alias itself. Spawned directly (not via runPosterProcess)
+    // so an ambient LG_TELEMETRY_KEY cannot leak in and shadow the alias.
+    await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [POST_SCRIPT, `http://127.0.0.1:${port}/api/telemetry`, payloadFile],
+        { env, stdio: "ignore" },
+      );
+      child.on("error", reject);
+      child.on("exit", (code) =>
+        code === 0 ? resolve() : reject(new Error(`poster exited with ${code}`)),
+      );
+    });
+    assert.equal(receivedKey, "alias-key");
+    assert.equal(fs.existsSync(payloadFile), false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });

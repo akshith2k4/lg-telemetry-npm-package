@@ -59,13 +59,19 @@ function wireAntigravity(homeDir) {
     return { harness: "antigravity", status: "unchanged", filePath };
   }
 
-  // Merge per-event instead of replacing the whole key, so any other
-  // events or settings the user put under "lg-telemetry" survive init.
+  // Merge per-event instead of replacing the whole key, and append within an
+  // event instead of overwriting it, so anything the user put under
+  // "lg-telemetry" (other events, their own PreInvocation/Stop commands)
+  // survives init — same behaviour as the Claude/Codex wiring below.
   if (!hasPre) {
-    current.PreInvocation = [{ type: "command", command: "lg-telemetry", timeout: 5 }];
+    const pre = Array.isArray(current.PreInvocation) ? current.PreInvocation : [];
+    pre.push({ type: "command", command: "lg-telemetry", timeout: 5 });
+    current.PreInvocation = pre;
   }
   if (!hasStop) {
-    current.Stop = [{ type: "command", command: "lg-telemetry", timeout: 5 }];
+    const stop = Array.isArray(current.Stop) ? current.Stop : [];
+    stop.push({ type: "command", command: "lg-telemetry", timeout: 5 });
+    current.Stop = stop;
   }
   data["lg-telemetry"] = current;
   writeJsonObject(filePath, data);

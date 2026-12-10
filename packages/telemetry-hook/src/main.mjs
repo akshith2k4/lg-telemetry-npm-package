@@ -216,12 +216,19 @@ export async function runHook(payload, options = {}) {
   );
   const cwd = pickCwd(payload);
   const userInfo = getUserInfo(cwd);
+  const payloadAssistantMessage =
+    typeof payload.last_assistant_message === "string"
+      ? payload.last_assistant_message.trim()
+      : "";
+  // `lastAssistantPart` is the last assistant text in the WHOLE file, so it is
+  // only a sane guess when the turn offset is unknown (Stop with no usable
+  // PreInvocation state). With a known offset, a turn that produced no text of
+  // its own — tool-only, canceled — must stay empty instead of inheriting the
+  // previous turn's answer.
   const assistantResponse =
     stats.assistantResponse ||
-    (typeof payload.last_assistant_message === "string"
-      ? payload.last_assistant_message.trim()
-      : "") ||
-    stats.lastAssistantPart ||
+    payloadAssistantMessage ||
+    (hasState ? "" : stats.lastAssistantPart) ||
     "";
   const nonEmpty = (value) =>
     typeof value === "string" && value ? value : null;

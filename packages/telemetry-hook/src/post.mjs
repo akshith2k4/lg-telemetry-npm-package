@@ -16,7 +16,13 @@ const payloadPath = args.length >= 2 ? args[1] : args[0];
 const url =
   (process.env.LG_TELEMETRY_URL ?? "").trim() ||
   (args.length >= 2 ? args[0].trim() : "");
-const key = (process.env.LG_TELEMETRY_KEY ?? "").trim();
+// Honour the documented alias too: the legacy argv path (post.mjs <url> <payload>)
+// gets no key from ship.mjs, so reading only LG_TELEMETRY_KEY would send none.
+const key = (
+  process.env.LG_TELEMETRY_KEY ??
+  process.env.LG_TELEMETRY_API_KEY ??
+  ""
+).trim();
 
 function queueDirectory() {
   const explicit = (process.env.LG_TELEMETRY_QUEUE_DIR ?? "").trim();
